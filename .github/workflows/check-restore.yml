@@ -1,0 +1,68 @@
+name: Verify restored effects under systemd
+on:
+  push:
+    branches: [checks/restore-oneshot]
+permissions:
+  contents: read
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Run the keyboard and menu tests
+        run: python3 -m unittest discover
+      - name: Compare the previous and updated units with a stand-in effect
+        shell: bash
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          sudo systemctl start "user@$(id -u).service"
+          mkdir -p "$XDG_RUNTIME_DIR/systemd/user"
+          dir=$(mktemp -d)
+          cat > "$dir/standin" <<'PY'
+          #!/usr/bin/env python3
+          import os, sys, time
+          from pathlib import Path
+          assert sys.argv[1:] == ['restore']
+          if os.fork():
+              sys.exit(0)
+          os.setsid()
+          if os.fork():
+              os._exit(0)
+          Path(__file__).with_name('pid').write_text(str(os.getpid()))
+          time.sleep(60)
+          PY
+          chmod +x "$dir/standin"
+          file=examples/systemd/kbrgb-restore.service
+          for case in before after; do
+            unit="kbrgb-$case.service"
+            ref=HEAD^
+            if [[ "$case" == before ]]; then ref=HEAD^^; fi
+            git show "$ref:$file" | sed "s|^ExecStart=kbrgb restore|ExecStart=$dir/standin restore|" > "$XDG_RUNTIME_DIR/systemd/user/$unit"
+            systemctl --user daemon-reload
+            systemctl --user start "$unit"
+            sleep 1
+            systemctl --user show "$unit" -p ActiveState -p SubState -p Result
+            if [[ "$case" == before ]]; then
+              [[ $(systemctl --user show "$unit" -p ActiveState --value) == inactive ]]
+              if test -f "$dir/pid" && kill -0 "$(cat "$dir/pid")" 2>/dev/null; then exit 1; fi
+              echo "Previous unit inactive, no surviving daemon"
+            else
+              systemctl --user is-active "$unit"
+              pid=$(cat "$dir/pid")
+              kill -0 "$pid"
+              systemctl --user restart "$unit"
+              sleep 1
+              newpid=$(cat "$dir/pid")
+              [[ "$pid" != "$newpid" ]]
+              kill -0 "$newpid"
+              systemctl --user stop "$unit"
+              sleep 1
+              if kill -0 "$newpid" 2>/dev/null; then exit 1; fi
+              echo "Restored daemon survives start, is replaced on restart and exits on stop"
+            fi
+          done
